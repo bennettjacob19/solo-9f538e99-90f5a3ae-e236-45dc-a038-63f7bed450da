@@ -8,6 +8,22 @@
   可行的最早开跑时刻”，该预约时刻在后续调度中不得被推迟；节点可以换。
 - 后续作业允许提前开跑（保守回填），前提是回填后队首仍能在其预约时刻
   （或更早）开跑——通过“模拟占用 + 全节点可行性”检查来保证。
+
+时钟推进是**离散事件模拟**，而不是逐刻度扫描：
+- 只有“有作业完工放卡”才会改变节点可用容量，因此推进过程中只跳到
+  下一个完工时刻（以及本次推进的终点）处理事件；
+- 每次事件先一次性放掉该时刻完工的所有作业的卡，再按提交顺序启动所有
+  现在就能开跑的队首；队首排不上时才做保守回填；
+- 本次推进期间开跑的作业，其结束时刻同样作为事件处理，准时放卡并让
+  后续作业启动。因此一次拨过多个预约点与分多次拨到同一终点，结果一致；
+- 长空档只需 O(事件数) 的时间，不随刻度数增长。
+
+并发：
+- 写操作（提交 / 推进 / 延长 / 重置）在 ``_state_lock`` 内串行，因此一次
+  推进要么完整地发生在其他写操作之前，要么完整地发生在之后；
+- 每次事件处理完都会原子发布一份完整快照；``snapshot()`` 在推进进行中
+  不等待写锁，直接返回最近一次已发布的完整快照。推进响应附带的快照则
+  固定取自本次推进的终点。
 """
 
 from __future__ import annotations
@@ -61,7 +77,7 @@ def _gpu_load(intervals: List[Tuple[int, int, int]], t: int) -> int:
 
 
 class Scheduler:
-    def __init__(self, nodes: Dict[str, int]):
+    def __init__(self, nodes: Dict[str, int], *, _publish_initial: bool = True):
         # nodes: 节点名 -> GPU 数
         if not nodes:
             raise ValueError("至少需要一个节点")
@@ -72,9 +88,15 @@ class Scheduler:
             n: [] for n in nodes
         }  # 节点 -> [(start, end, gpus, job_id)]，仅 RUNNING 作业
         self._next_id = 1
-        self._lock = threading.RLock()
+        # 写操作串行锁；snapshot 在锁被持有时不等待它。
+        self._state_lock = threading.RLock()
+        # 已发布快照是只读的；读取只拿这把很短的锁。
+        self._snapshot_lock = threading.Lock()
+        self._published_snapshot: Optional[dict] = None
         # 当前队首预约：{"job_id", "start"}。只锁定“时刻”，不锁定节点。
         self.head_reservation: Optional[dict] = None
+        if _publish_initial:
+            self._published_snapshot = self._build_snapshot()
 
     # ------------------------------------------------------------------ #
     # 基础工具
@@ -159,7 +181,11 @@ class Scheduler:
     # 对外操作
     # ------------------------------------------------------------------ #
     def submit(self, gpus: int, duration: int) -> Job:
-        with self._lock:
+        return self.submit_with_snapshot(gpus, duration)[0]
+
+    def submit_with_snapshot(self, gpus: int, duration: int) -> Tuple[Job, dict]:
+        """提交作业，并返回与提交结果同一事务点的完整快照。"""
+        with self._state_lock:
             if not isinstance(gpus, int) or gpus <= 0:
                 raise SchedulerError("gpus 必须为正整数")
             if not isinstance(duration, int) or duration <= 0:
@@ -177,23 +203,48 @@ class Scheduler:
             self._next_id += 1
             self.jobs[job.id] = job
             self._run_schedule()
-            return job
+            return job, self._publish_current()
 
     def advance(self, ticks: int) -> None:
-        with self._lock:
+        self.advance_with_snapshot(ticks)
+
+    def advance_with_snapshot(self, ticks: int) -> dict:
+        """离散事件推进时钟，返回本次推进终点时刻的完整快照。
+
+        只跳到“有作业完工”的事件时刻；在每个事件处先统一放卡，再按队列
+        顺序启动能开跑的作业并做保守回填。事件处理完即发布一份快照，
+        因此推进尚未结束时 GET /state 也能读到最近一份完整状态。
+        """
+        with self._state_lock:
             if not isinstance(ticks, int) or ticks <= 0:
                 raise SchedulerError("推进量必须为正整数")
-            self.clock += ticks
-            self._complete_finished()
-            self._run_schedule()
+            target = self.clock + ticks
+            now = self.clock
+
+            while True:
+                next_end = self._next_completion_time(now)
+                if next_end is None or next_end > target:
+                    break
+                now = next_end
+                self.clock = now
+                self._run_schedule()
+                self._publish_current()
+
+            self.clock = target
+            # 终点未必是事件时刻；这里发布终点快照，保证响应中的 clock
+            # 与 snapshot 都取自本次推进的终点。
+            return self._publish_current()
 
     def extend(self, job_id: int, extra: int) -> dict:
+        return self.extend_with_snapshot(job_id, extra)[0]
+
+    def extend_with_snapshot(self, job_id: int, extra: int) -> Tuple[dict, dict]:
         """在跑作业申请延长 extra 个时钟单位。
 
         约束：延长后队首（若存在等待队列）的预约时刻不得被推迟。
         被拒绝则作业沿用原结束时刻。
         """
-        with self._lock:
+        with self._state_lock:
             if not isinstance(extra, int) or extra <= 0:
                 raise SchedulerError("延长量必须为正整数")
             job = self.jobs.get(job_id)
@@ -251,7 +302,7 @@ class Scheduler:
                 job.actual_end = new_end
                 job.duration = new_end - job.actual_start
             self._run_schedule()
-            return record
+            return record, self._publish_current()
 
     # ------------------------------------------------------------------ #
     # 调度主循环
@@ -259,13 +310,29 @@ class Scheduler:
     def _ordered_jobs(self) -> List[Job]:
         return [self.jobs[k] for k in sorted(self.jobs, key=lambda i: (self.jobs[i].submit_time, i))]
 
-    def _complete_finished(self) -> None:
-        for job in self.jobs.values():
-            if job.status is JobStatus.RUNNING and job.actual_end <= self.clock:
+    def _complete_finished(self, now: Optional[int] = None) -> None:
+        """把 now（默认当前时钟）及之前到期的 RUNNING 作业全部放卡。
+
+        同一时刻完工的作业会先全部被移除，之后才开始新的作业，因此它们
+        是“一起放卡”的，不会被先放卡的作业挡在门外。
+        """
+        t = self.clock if now is None else now
+        for job in self._ordered_jobs():
+            if job.status is JobStatus.RUNNING and job.actual_end <= t:
                 job.status = JobStatus.COMPLETED
                 self.allocations[job.node] = [
                     item for item in self.allocations[job.node] if item[3] != job.id
                 ]
+
+    def _next_completion_time(self, now: int) -> Optional[int]:
+        """now 之后最近的完工放卡时刻。没有在跑作业时返回 None。
+
+        可行性只在放卡时刻发生变化，所以离散事件推进只需要这些时刻，
+        与推进刻度数无关。
+        """
+        ends = [item[1] for items in self.allocations.values() for item in items]
+        future = [e for e in ends if e > now]
+        return min(future) if future else None
 
     def _start_job(self, job: Job, node: str, start: int) -> None:
         end = start + job.duration
@@ -282,35 +349,43 @@ class Scheduler:
         """每个事件（提交 / 时钟推进 / 延长裁决）后调用。
 
         步骤：
-        1. 完工清理；
-        2. 队首能现在开跑就立即开跑（节点任选，保持预约不被推迟）；
-        3. 否则公布/维持队首最早预约时刻（时刻不得推迟，可提前，节点可换）；
-        4. 后续作业逐个尝试在“现在”回填，回填不得使队首预约失效。
+        1. 完工清理（同一刻一起放卡）；
+        2. 从队首开始，按提交顺序启动所有“现在”就能开跑的作业；
+        3. 队首排不上时公布/维持其最早预约时刻（只允许提前，节点可换）；
+        4. 队首仍等待时，后续作业逐个尝试在“现在”回填，且回填不得使
+           队首预约失效。
         """
         self._complete_finished()
+        self._schedule_at(self.clock)
+
+    def _schedule_at(self, now: int) -> None:
         queued = [j for j in self._ordered_jobs() if j.status is JobStatus.QUEUED]
         if not queued:
             self.head_reservation = None
             return
 
-        head = queued[0]
-        now = self.clock
-
-        # 2. 队首能否现在开跑
-        immediate = self._earliest_start_any_node(head.gpus, head.duration, now)
-        if immediate is not None and immediate[0] == now:
+        # 2. 队首依次启动：前一队列作业开跑后，新的队首若也能现在开跑，
+        #    继续启动，直到队首排不上为止。
+        while queued:
+            head = queued[0]
+            immediate = self._earliest_start_any_node(head.gpus, head.duration, now)
+            if immediate is None or immediate[0] > now:
+                break
             self._start_job(head, immediate[2], now)
             self.head_reservation = None
-            queued = queued[1:]
-            if not queued:
-                return
-            head = queued[0]
+            queued.pop(0)
 
-        # 3. 队首预约时刻：全节点最早可行值；与既有预约取较早者，绝不推迟
-        reservation = self._earliest_start_any_node(
-            head.gpus, head.duration, now
-        )
-        # 卡数超容量的作业在提交时已拒绝，这里 reservation 必非 None
+        if not queued:
+            self.head_reservation = None
+            return
+
+        head = queued[0]
+        reservation = self._earliest_start_any_node(head.gpus, head.duration, now)
+        # 卡数超容量的作业在提交时已拒绝，这里 reservation 必非 None；
+        # 仍做防御，避免异常输入让调度崩溃。
+        if reservation is None:
+            self.head_reservation = None
+            return
         reserved_start = reservation[0]
         if (
             self.head_reservation is None
@@ -319,29 +394,26 @@ class Scheduler:
             self.head_reservation = {"job_id": head.id, "start": reserved_start}
         else:
             # 同一队首：预约只允许提前，不允许被回填/延长推迟
-            self.head_reservation["start"] = min(
-                self.head_reservation["start"], reserved_start
-            )
-            reserved_start = self.head_reservation["start"]
+            reserved_start = min(self.head_reservation["start"], reserved_start)
+            self.head_reservation = {"job_id": head.id, "start": reserved_start}
 
-        # 4. 后续作业保守回填：只允许“现在”开跑，且不得推迟队首预约
+        # 3. 队首排不上的前提下，后续作业保守回填。只允许“现在”开跑，
+        #    且必须保持队首预约（节点可换）。
         for job in queued[1:]:
-            placed = False
+            if job.status is not JobStatus.QUEUED:
+                continue
             for node in sorted(self.nodes):
                 if not self._feasible_on_node(node, job.gpus, now, now + job.duration):
                     continue
-                # 模拟放上该作业，再验证队首预约仍成立（节点可换）
+                # 模拟放上该作业，再验证队首预约仍成立
                 self.allocations[node].append(
                     (now, now + job.duration, job.gpus, job.id)
                 )
                 if self._head_reservation_holds(head, reserved_start):
                     self._start_job(job, node, now)
-                    placed = True
                     break
                 # 回滚试探
                 self.allocations[node].pop()
-            if not placed:
-                continue  # 留在队列，等后续时钟推进再试
 
     # ------------------------------------------------------------------ #
     # 状态视图
@@ -349,7 +421,7 @@ class Scheduler:
     def _projected_starts(self) -> Dict[int, dict]:
         """为每个 QUEUED 作业估算最早可开跑时刻（基于当前占用的投影，
         不改变真实状态）。"""
-        shadow = Scheduler(self.nodes)
+        shadow = Scheduler(self.nodes, _publish_initial=False)
         shadow.clock = self.clock
         shadow._next_id = self._next_id
         for jid, job in self.jobs.items():
@@ -387,63 +459,91 @@ class Scheduler:
             )
         return projected
 
-    def snapshot(self) -> dict:
-        with self._lock:
-            self._complete_finished()
-            projected = self._projected_starts()
-            queued = [j for j in self._ordered_jobs() if j.status is JobStatus.QUEUED]
-            head_reservation = None
-            if queued:
-                head = queued[0]
-                p = projected[head.id]
-                head_reservation = {
-                    "job_id": head.id,
-                    "earliest_start": p["start"],
-                    "projected_end": (p["start"] + head.duration) if p["start"] is not None else None,
-                    "node_candidates": sorted(
-                        n
-                        for n in self.nodes
-                        if (t := self._earliest_start_on_node(
-                            n, head.gpus, head.duration, self.clock
-                        ))
-                        is not None
-                        and t == p["start"]
-                    ),
-                }
+    def _build_snapshot(self) -> dict:
+        projected = self._projected_starts()
+        queued = [j for j in self._ordered_jobs() if j.status is JobStatus.QUEUED]
+        head_reservation = None
+        if queued:
+            head = queued[0]
+            p = projected[head.id]
+            head_reservation = {
+                "job_id": head.id,
+                "earliest_start": p["start"],
+                "projected_end": (p["start"] + head.duration) if p["start"] is not None else None,
+                "node_candidates": sorted(
+                    n
+                    for n in self.nodes
+                    if (t := self._earliest_start_on_node(
+                        n, head.gpus, head.duration, self.clock
+                    ))
+                    is not None
+                    and t == p["start"]
+                ),
+            }
 
-            node_views = {}
-            for node, cap in self.nodes.items():
-                intervals = self._intervals(node)
-                used_now = _gpu_load(intervals, self.clock)
-                node_views[node] = {
-                    "capacity": cap,
-                    "used_at_clock": used_now,
-                    "free_at_clock": cap - used_now,
-                    "running": [
-                        {"job_id": jid, "start": s, "end": e, "gpus": g}
-                        for s, e, g, jid in sorted(self.allocations[node])
-                    ],
-                }
-
-            return {
-                "clock": self.clock,
-                "nodes": node_views,
-                "head_reservation": head_reservation,
-                "jobs": [
-                    {
-                        **job.to_dict(),
-                        "projected_earliest_start": projected.get(job.id, {}).get("start"),
-                        "projected_node": projected.get(job.id, {}).get("node"),
-                    }
-                    for job in self._ordered_jobs()
+        node_views = {}
+        for node, cap in self.nodes.items():
+            intervals = self._intervals(node)
+            used_now = _gpu_load(intervals, self.clock)
+            node_views[node] = {
+                "capacity": cap,
+                "used_at_clock": used_now,
+                "free_at_clock": cap - used_now,
+                "running": [
+                    {"job_id": jid, "start": s, "end": e, "gpus": g}
+                    for s, e, g, jid in sorted(self.allocations[node])
                 ],
             }
 
+        return {
+            "clock": self.clock,
+            "nodes": node_views,
+            "head_reservation": head_reservation,
+            "jobs": [
+                {
+                    **job.to_dict(),
+                    "projected_earliest_start": projected.get(job.id, {}).get("start"),
+                    "projected_node": projected.get(job.id, {}).get("node"),
+                }
+                for job in self._ordered_jobs()
+            ],
+        }
+
+    def _publish_current(self) -> dict:
+        """在持有写锁、状态处于一致点时发布一份完整快照。"""
+        snap = self._build_snapshot()
+        with self._snapshot_lock:
+            self._published_snapshot = snap
+        return snap
+
+    def snapshot(self) -> dict:
+        """读取最近一份完整状态。
+
+        若没有写操作在进行，直接按当前状态生成并发布；若写操作（尤其是
+        一次时钟推进）正持有写锁，则不等待，返回最近一次已发布快照。
+        推进过程中每处理完一个事件就会发布一份完整快照。
+        """
+        acquired = self._state_lock.acquire(blocking=False)
+        if acquired:
+            try:
+                return self._publish_current()
+            finally:
+                self._state_lock.release()
+        with self._snapshot_lock:
+            snap = self._published_snapshot
+        if snap is None:  # 理论上仅影子调度器会走到这里
+            raise SchedulerError("尚无可用快照")
+        return snap
+
     def reset(self) -> None:
-        with self._lock:
+        self.reset_with_snapshot()
+
+    def reset_with_snapshot(self) -> dict:
+        with self._state_lock:
             self.clock = 0
             self.jobs.clear()
             for n in self.allocations:
                 self.allocations[n].clear()
             self._next_id = 1
             self.head_reservation = None
+            return self._publish_current()

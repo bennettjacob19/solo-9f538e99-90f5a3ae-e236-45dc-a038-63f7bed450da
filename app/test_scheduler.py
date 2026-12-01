@@ -306,7 +306,269 @@ def test_full_timeline_completes():
 
 
 # --------------------------------------------------------------------------- #
-# 二、FastAPI HTTP 路径
+# 三、跨预约推进 / 同刻放卡 / 推进原子性与并发
+# --------------------------------------------------------------------------- #
+def test_advance_jumps_straight_to_reservation_start():
+    """一次拨过预约开跑点：作业在预约时刻 t=10 开跑，而不是拖到推进终点。"""
+    s = make_scheduler()
+    place(s, 1, 10, "node-a")   # j1 node-a 1 卡 (0,10)
+    place(s, 2, 10, "node-b")   # j2 node-b 整节点 (0,10)
+    head = s.submit(2, 2)       # j3 队首，预约 t=10
+    assert head.status is JobStatus.QUEUED
+    assert s.snapshot()["head_reservation"]["earliest_start"] == 10
+
+    # 一口气推进 18：越过 t=10 的预约开跑点
+    snap = s.advance_with_snapshot(18)
+    jobs = {j["id"]: j for j in snap["jobs"]}
+    assert snap["clock"] == 18
+    assert jobs[head.id]["status"] == "COMPLETED"
+    assert jobs[head.id]["actual_start"] == 10
+    assert jobs[head.id]["actual_end"] == 12
+    # 两节点同在 t=10 放卡，节点任选其一（同机、整 2 卡）
+    node = jobs[head.id]["node"]
+    assert node in s.nodes
+    assert snap["nodes"][node]["capacity"] == 2
+
+
+def test_advance_starts_and_frees_jobs_within_one_jump():
+    """本次推进中开跑的作业，到结束时刻也按时放卡，并启动下一队首。"""
+    s = make_scheduler()
+    place(s, 2, 10, "node-a")   # j1 node-a 整节点 (0,10)
+    j2 = s.submit(2, 2)         # 立即 node-b (0,2)
+    j3 = s.submit(2, 3)         # 队首：等 node-a / node-b
+    j4 = s.submit(2, 1)         # 继续排队
+
+    snap = s.advance_with_snapshot(30)
+    jobs = {j["id"]: j for j in snap["jobs"]}
+    assert jobs[j1_id := 1]["status"] == "COMPLETED"
+    # j2 在 t=2 完工放卡 -> j3 在 t=2 开跑 -> t=5 完工 -> j4 在 t=5 开跑
+    assert (jobs[j2.id]["actual_start"], jobs[j2.id]["actual_end"]) == (0, 2)
+    assert (jobs[j3.id]["actual_start"], jobs[j3.id]["actual_end"]) == (2, 5)
+    assert (jobs[j4.id]["actual_start"], jobs[j4.id]["actual_end"]) == (5, 6)
+    assert jobs[j2.id]["node"] == jobs[j3.id]["node"] == jobs[j4.id]["node"] == "node-b"
+    assert all(j["status"] == "COMPLETED" for j in snap["jobs"])
+    assert snap["head_reservation"] is None
+    for view in snap["nodes"].values():
+        assert view["running"] == []
+
+
+def test_same_tick_completions_free_cards_together():
+    """同一时刻完工的作业一起放卡，之后能开跑的作业在同刻依次启动。"""
+    s = make_scheduler()
+    place(s, 1, 5, "node-a")    # j1 node-a 1 卡 (0,5)
+    place(s, 1, 5, "node-a")    # j2 node-a 另 1 卡 (0,5)
+    place(s, 2, 5, "node-b")    # 整节点 (0,5)
+    j3 = s.submit(2, 2)         # 队首：需 node-a 上两张卡同刻释放才有整节点
+    j4 = s.submit(1, 20)        # 后续长作业：现在两节点都满，只能排队
+    assert j3.status is JobStatus.QUEUED and j4.status is JobStatus.QUEUED
+    assert s.snapshot()["head_reservation"]["earliest_start"] == 5
+
+    snap = s.advance_with_snapshot(5)
+    jobs = {j["id"]: j for j in snap["jobs"]}
+    assert snap["clock"] == 5
+    # t=5 三个作业的卡一起释放；队首 j3 先开跑，j4 随后在另一节点开跑
+    assert all(jobs[i]["status"] == "COMPLETED" for i in (1, 2, 3))
+    assert jobs[j3.id]["actual_start"] == 5
+    assert jobs[j3.id]["actual_end"] == 7
+    assert jobs[j4.id]["actual_start"] == 5
+    assert jobs[j4.id]["actual_end"] == 25
+    # 同一作业不跨节点，且两节点各自占卡数不超过容量
+    assert jobs[j3.id]["node"] != jobs[j4.id]["node"]
+    for node, view in snap["nodes"].items():
+        assert view["used_at_clock"] <= view["capacity"]
+        assert all(r["gpus"] <= view["capacity"] for r in view["running"])
+
+
+def _timeline(snap):
+    return {
+        j["id"]: (
+            j["status"],
+            j["node"],
+            j["actual_start"],
+            j["actual_end"],
+        )
+        for j in snap["jobs"]
+    }
+
+
+def _allocations(snap):
+    return {
+        node: [(r["job_id"], r["start"], r["end"], r["gpus"]) for r in v["running"]]
+        for node, v in snap["nodes"].items()
+    }
+
+
+def test_path_independence_one_jump_vs_many_steps():
+    """无其他写操作时，分几步拨到同一时刻与一次拨到，实际起止/节点/占卡一致。"""
+    def build() -> Scheduler:
+        s = make_scheduler()
+        place(s, 1, 3, "node-a")
+        place(s, 2, 7, "node-b")
+        s.submit(2, 2)
+        s.submit(1, 1)
+        s.submit(2, 4)
+        s.submit(1, 6)
+        s.submit(2, 1)
+        return s
+
+    single = build()
+    single_snap = single.advance_with_snapshot(12)
+
+    stepped = build()
+    for step in (2, 3, 1, 4, 2):  # 共 12
+        stepped.advance(step)
+    one_by_one = build()
+    for _ in range(12):
+        one_by_one.advance(1)
+
+    assert single.clock == stepped.clock == one_by_one.clock == 12
+    assert _timeline(single_snap) == _timeline(stepped.snapshot())
+    assert _timeline(single_snap) == _timeline(one_by_one.snapshot())
+    assert _allocations(single_snap) == _allocations(stepped.snapshot())
+    assert _allocations(single_snap) == _allocations(one_by_one.snapshot())
+
+
+def test_long_gap_does_not_scan_ticks():
+    """长空档只按完工事件推进，不随刻度数线性扫描。"""
+    import time
+
+    s = make_scheduler()
+    place(s, 1, 5, "node-a")
+    big = 10**9
+    t0 = time.monotonic()
+    snap = s.advance_with_snapshot(big)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.0, f"推进 {big} 刻度耗时 {elapsed:.3f}s，疑似逐刻扫描"
+    assert snap["clock"] == big
+    assert snap["jobs"][0]["status"] == "COMPLETED"
+
+
+def test_snapshot_readable_while_advance_in_progress():
+    """推进期间 GET /state 不等待推进结束，可读到最近一次完整状态。"""
+    import threading
+
+    s = make_scheduler()
+    place(s, 1, 10, "node-a")
+    place(s, 2, 10, "node-b")
+    s.submit(2, 5)
+
+    original_publish = s._publish_current
+    entered = threading.Event()
+    release = threading.Event()
+    calls = {"n": 0}
+
+    def blocking_publish():
+        calls["n"] += 1
+        snap = original_publish()
+        if calls["n"] == 1:  # t=10 事件已发布，阻塞在继续推进（终点 100）之前
+            entered.set()
+            release.wait(timeout=5)
+        return snap
+
+    s._publish_current = blocking_publish  # type: ignore[method-assign]
+
+    result = {}
+
+    def run_advance():
+        result["snap"] = s.advance_with_snapshot(100)
+
+    advancer = threading.Thread(target=run_advance)
+    advancer.start()
+    try:
+        assert entered.wait(timeout=5), "推进未按预期在中间事件处停顿"
+        # 推进仍持有写锁；读取必须立即返回已发布快照
+        import time
+
+        t0 = time.monotonic()
+        mid = s.snapshot()
+        assert time.monotonic() - t0 < 0.5
+        assert mid["clock"] == 10
+        assert mid["jobs"][0]["status"] == "COMPLETED"  # 已公布中间状态的完工
+        # 中间快照自身完整：时钟、作业、占用都自洽
+        for view in mid["nodes"].values():
+            for r in view["running"]:
+                assert r["end"] > mid["clock"]
+    finally:
+        release.set()
+        advancer.join(timeout=5)
+    assert not advancer.is_alive()
+    assert result["snap"]["clock"] == 100
+
+
+def test_other_writes_serialize_around_advance():
+    """其他写操作要么整次在推进之前、要么整次在之后；推进回包取终点。"""
+    import threading
+
+    s = make_scheduler()
+    place(s, 1, 10, "node-a")
+    place(s, 2, 10, "node-b")
+    s.submit(2, 5)
+
+    original_publish = s._publish_current
+    entered = threading.Event()
+    release = threading.Event()
+    calls = {"n": 0}
+
+    def blocking_publish():
+        calls["n"] += 1
+        snap = original_publish()
+        if calls["n"] == 1:  # t=10 事件已发布，阻塞在继续推进（终点 100）之前
+            entered.set()
+            release.wait(timeout=5)
+        return snap
+
+    s._publish_current = blocking_publish  # type: ignore[method-assign]
+
+    advance_result = {}
+    submit_result = {}
+
+    def run_advance():
+        advance_result["snap"] = s.advance_with_snapshot(100)
+
+    def run_submit():
+        submit_result["job"], submit_result["snap"] = s.submit_with_snapshot(1, 2)
+
+    advancer = threading.Thread(target=run_advance)
+    advancer.start()
+    try:
+        assert entered.wait(timeout=5)
+        submitter = threading.Thread(target=run_submit)
+        submitter.start()
+        submitter.join(timeout=0.5)
+        assert submitter.is_alive(), "推进期间提交必须在写锁外等待"
+    finally:
+        release.set()
+        advancer.join(timeout=5)
+    submitter.join(timeout=5)
+    assert not submitter.is_alive()
+
+    assert advance_result["snap"]["clock"] == 100
+    assert submit_result["job"].submit_time == 100  # 整次推进之后生效
+    assert submit_result["snap"]["clock"] == 100
+    # 推进回包快照取自终点，且不包含在其之后才提交的作业
+    assert {j["id"] for j in advance_result["snap"]["jobs"]} == {1, 2, 3}
+    assert {j["id"] for j in submit_result["snap"]["jobs"]} == {1, 2, 3, 4}
+
+
+def test_api_advance_over_reservation_returns_endpoint_snapshot(client):
+    from app.main import scheduler
+
+    place(scheduler, 1, 10, "node-a")
+    place(scheduler, 2, 10, "node-b")
+    r = client.post("/jobs", json={"gpus": 2, "duration": 3})
+    head_id = r.json()["submitted"]["id"]
+
+    r = client.post("/clock/advance", json={"ticks": 15})
+    body = r.json()
+    assert body["clock"] == 15
+    assert body["snapshot"]["clock"] == 15
+    head = next(j for j in body["snapshot"]["jobs"] if j["id"] == head_id)
+    assert head["actual_start"] == 10  # 预约开跑点，而非终点 15
+    assert head["actual_end"] == 13
+
+
+# --------------------------------------------------------------------------- #
+# 四、FastAPI HTTP 路径
 # --------------------------------------------------------------------------- #
 @pytest.fixture()
 def client():

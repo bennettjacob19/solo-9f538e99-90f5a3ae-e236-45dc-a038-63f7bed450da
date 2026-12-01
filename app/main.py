@@ -43,28 +43,32 @@ class ExtendRequest(BaseModel):
 @app.post("/jobs", summary="提交作业", status_code=201)
 def submit_job(req: SubmitRequest):
     try:
-        job = scheduler.submit(gpus=req.gpus, duration=req.duration)
+        # 提交与快照取自同一事务点，避免并发的推进改变回包内容
+        job, snapshot = scheduler.submit_with_snapshot(gpus=req.gpus, duration=req.duration)
     except SchedulerError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    return {"submitted": job.to_dict(), "snapshot": scheduler.snapshot()}
+    return {"submitted": job.to_dict(), "snapshot": snapshot}
 
 
 @app.post("/clock/advance", summary="推进演练时钟")
 def advance_clock(req: AdvanceRequest):
     try:
-        scheduler.advance(ticks=req.ticks)
+        # 回包的 clock 与 snapshot 都固定取自本次推进的终点
+        snapshot = scheduler.advance_with_snapshot(ticks=req.ticks)
     except SchedulerError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    return {"clock": scheduler.clock, "snapshot": scheduler.snapshot()}
+    return {"clock": snapshot["clock"], "snapshot": snapshot}
 
 
 @app.post("/jobs/{job_id}/extend", summary="在跑作业申请延长时限")
 def extend_job(job_id: int, req: ExtendRequest):
     try:
-        decision = scheduler.extend(job_id=job_id, extra=req.extra)
+        decision, snapshot = scheduler.extend_with_snapshot(
+            job_id=job_id, extra=req.extra
+        )
     except SchedulerError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    return {"extension_decision": decision, "snapshot": scheduler.snapshot()}
+    return {"extension_decision": decision, "snapshot": snapshot}
 
 
 @app.get("/state", summary="查看时钟、预约、节点占用与各作业时间线")
