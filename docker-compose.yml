@@ -1,0 +1,12 @@
+services:
+  api:
+    build: .
+    image: gpu-queue-drill:latest
+    container_name: gpu-queue-drill
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/state')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5

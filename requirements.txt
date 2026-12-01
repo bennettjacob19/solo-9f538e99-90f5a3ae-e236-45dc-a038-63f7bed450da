@@ -1,0 +1,6 @@
+fastapi>=0.165.0
+uvicorn[standard]>=0.34.0
+pydantic>=2.11.0
+# 自测依赖（docker compose run --rm api python -m pytest ... 时使用）
+httpx>=0.29.0
+pytest>=9.2.0
